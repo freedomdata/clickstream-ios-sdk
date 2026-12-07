@@ -1,0 +1,72 @@
+name: Build & Test
+
+on:
+  push:
+    tags:
+      - '[0-9]+.[0-9]+.[0-9]+'  # срабатывает на semver теги: 2.1.0, 2.2.0 и т.д.
+
+jobs:
+  build:
+    name: Swift Build
+    runs-on: macos-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select iOS Simulator
+        id: simulator
+        run: |
+          ios_runtime() {
+            xcrun simctl list runtimes --json | jq -r '
+              [.runtimes[] | select(.isAvailable and .platform == "iOS")]
+              | max_by(.version | split(".") | map(tonumber))
+              | .identifier // empty
+            '
+          }
+
+          runtime=$(ios_runtime)
+          if [[ -z "$runtime" ]]; then
+            xcodebuild -downloadPlatform iOS
+            runtime=$(ios_runtime)
+          fi
+          if [[ -z "$runtime" ]]; then
+            echo "::error::No available iOS Simulator runtime after installation"
+            exit 1
+          fi
+
+          udid=$(xcrun simctl list devices available --json | jq -r --arg runtime "$runtime" '
+            [.devices[$runtime][]? | select(.isAvailable and (.name | startswith("iPhone")))]
+            | first | .udid // empty
+          ')
+          if [[ -z "$udid" ]]; then
+            device_type=$(xcrun simctl list runtimes --json | jq -r --arg runtime "$runtime" '
+              [.runtimes[] | select(.identifier == $runtime)
+                | .supportedDeviceTypes[]? | select(.productFamily == "iPhone")]
+              | first | .identifier // empty
+            ')
+            if [[ -z "$device_type" ]]; then
+              echo "::error::No iPhone device type available for $runtime"
+              exit 1
+            fi
+            udid=$(xcrun simctl create "ClickstreamSDK CI" "$device_type" "$runtime")
+          fi
+          echo "udid=$udid" >> "$GITHUB_OUTPUT"
+
+      - name: Build
+        run: |
+          xcodebuild build \
+            -scheme ClickstreamSDK \
+            -destination 'generic/platform=iOS Simulator' \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            ONLY_ACTIVE_ARCH=NO
+
+      - name: Test
+        run: |
+          xcodebuild test \
+            -scheme ClickstreamSDK \
+            -destination "platform=iOS Simulator,id=$SIMULATOR_UDID" \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO
+        env:
+          SIMULATOR_UDID: ${{ steps.simulator.outputs.udid }}
